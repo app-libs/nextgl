@@ -40,6 +40,8 @@ The close-ups are cut from the full screens below and scaled to the same size.
 
 1. Copy the folder `machines/nextgl` from this repository into the `machines` folder on the Next's SD card, so that you have
    `machines/nextgl/core3.bit` and `machines/nextgl/core.cfg`. Eject the card safely.
+   You don't need to copy any ROM files. The core uses the ones already in `machines/next` on your card. If the core list says
+   "No ROM files in /machines/nextgl", that's normal: press BREAK and start the core.
 2. Switch the Next on and press **C** at the start screen ("Press C for extra cores").
 3. Move to a free slot. **Whatever is in the slot you choose is replaced.** Press **SPACE**, choose **Next 1080p test**, press **ENTER**, and wait
    until it has finished. Don't switch off while it writes.
