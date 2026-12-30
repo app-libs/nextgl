@@ -3,6 +3,9 @@
 A test build of the ZX Spectrum Next core for the **KS3 (issue 5 board)** with a 1080p HDMI picture. While NextZXOS runs, its text is
 redrawn with high-resolution letters.
 
+**Only the core is changed. The ROMs are untouched:** NextZXOS, 48K, 128K and the rest run from the same files on your SD card as before, and
+so does the firmware (`TBBLUE.FW`). The new letters are drawn by the core on their way to the screen.
+
 Unofficial: based on the [official core](https://gitlab.com/SpectrumNext/ZX_Spectrum_Next_FPGA), not made or supported by its authors.
 
 ## Before and after
