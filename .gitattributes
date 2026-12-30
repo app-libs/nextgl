@@ -1,0 +1,4 @@
+*.bit binary
+*.patch -text
+SHA256SUMS -text
+machines/** -text

@@ -1,0 +1,702 @@
+diff --git a/cores/zxnext/src/pll/A7-Issue-5-V3/clock_system.vhd b/cores/zxnext/src/pll/A7-Issue-5-V3/clock_system.vhd
+index 00273c6..36ab01a 100644
+--- a/cores/zxnext/src/pll/A7-Issue-5-V3/clock_system.vhd
++++ b/cores/zxnext/src/pll/A7-Issue-5-V3/clock_system.vhd
+@@ -56,6 +56,8 @@ entity clock_system is
+       
+       o_CLK_HDMI_27    : out std_logic;
+       o_CLK_HDMI_135   : out std_logic;
++      o_raw_27         : out std_logic;
++      o_raw_135        : out std_logic;
+       o_CLK_HDMI_135_N : out std_logic;
+ 
+       -- System Clocks
+@@ -615,6 +617,8 @@ begin
+ 
+    o_CLK_HDMI_EN_50 <= mmcm_base_locked;
+    o_CLK_HDMI_27 <= CLK_HDMI_27;
++   o_raw_27 <= clkout_hdmi_27;      -- to hd_clocks
++   o_raw_135 <= clkout_hdmi_135;
+    o_CLK_HDMI_135 <= CLK_HDMI_135;
+    o_CLK_HDMI_135_N <= CLK_HDMI_135_N;
+ 
+diff --git a/cores/zxnext/src/video/hdmi/hdmi_frame.vhd b/cores/zxnext/src/video/hdmi/hdmi_frame.vhd
+index c652ad2..e2cc6b3 100644
+--- a/cores/zxnext/src/video/hdmi/hdmi_frame.vhd
++++ b/cores/zxnext/src/video/hdmi/hdmi_frame.vhd
+@@ -55,6 +55,13 @@ entity hdmi_frame is
+       o_hsync_n        : out std_logic;
+       
+       o_rgb            : out std_logic_vector(8 downto 0);
++
++      -- the 80K buffer (hd_buf)
++
++      o_buf_we         : out std_logic;                     -- CLK_14
++      o_buf_waddr      : out std_logic_vector(16 downto 0);
++      o_buf_raddr      : out std_logic_vector(16 downto 0); -- ~ 27 MHz
++      i_buf_rdata      : in std_logic_vector(8 downto 0);   -- one clock later
+       
+       -- hdmi configuration
+       
+@@ -411,62 +418,12 @@ gen_buffer_1X: if (LARGE_BUFFER = '1') generate
+       end if;
+    end process;
+    
+-   -- construct 80K buffer
+-   -- (74K is needed for 60 Hz HDMI, 50 Hz ZX frames)
+-
+-   hdmi_buffer_0 : entity work.dpram2
+-   generic map
+-   (
+-      addr_width_g   => 16,    -- 64K
+-      data_width_g   => 9
+-   )
+-   port map
+-   (
+-      -- sync write only port
+-      clk_a_i        => i_CLK_RGB,
+-      we_i           => we_en_0,
+-      addr_a_i       => waddr(15 downto 0),
+-      data_a_i       => i_rgb,
+-      -- sync read only port
+-      clk_b_i        => i_CLK_HDMI,
+-      addr_b_i       => raddr(15 downto 0),
+-      data_b_o       => rgb_raw_0
+-   );
+-
+-   hdmi_buffer_1 : entity work.dpram2
+-   generic map
+-   (
+-      addr_width_g   => 14,    -- 16K
+-      data_width_g   => 9
+-   )
+-   port map
+-   (
+-      -- sync write only port
+-      clk_a_i        => i_CLK_RGB,
+-      we_i           => we_en_1,
+-      addr_a_i       => waddr(13 downto 0),
+-      data_a_i       => i_rgb,
+-      -- sync read only port
+-      clk_b_i        => i_CLK_HDMI,
+-      addr_b_i       => raddr(13 downto 0),
+-      data_b_o       => rgb_raw_1
+-   );
+-
+-   we_en_0 <= i_CLK_RGB_EN when waddr(16) = '0' else '0';
+-   we_en_1 <= i_CLK_RGB_EN when waddr(16) = '1' else '0';
+-
+--- rgb_raw <= rgb_raw_0 when raddr(16) = '0' else rgb_raw_1;
+-
+--- note: output data corresponds to raddr prior to hdmi clock edge
+-
+-   process (i_CLK_HDMI)
+-   begin
+-      if rising_edge(i_CLK_HDMI) then
+-         raddr_select <= raddr(16);
+-      end if;
+-   end process;
++   -- the 80K buffer is outside: shared with the 1080p picture
+ 
+-   rgb_raw <= rgb_raw_0 when raddr_select = '0' else rgb_raw_1;
++   o_buf_we <= i_CLK_RGB_EN;
++   o_buf_waddr <= waddr;
++   o_buf_raddr <= raddr;
++   rgb_raw <= i_buf_rdata;
+ 
+ end generate;
+ 
+diff --git a/cores/zxnext/src/video/zxula.vhd b/cores/zxnext/src/video/zxula.vhd
+index af1d61a..ab1b175 100644
+--- a/cores/zxnext/src/video/zxula.vhd
++++ b/cores/zxnext/src/video/zxula.vhd
+@@ -90,6 +90,9 @@ entity zxula is
+       o_ula_pixel             : out std_logic_vector(7 downto 0);
+       o_ula_select_bgnd       : out std_logic;
+       o_ula_clipped           : out std_logic;
++      o_glyph_ink             : out std_logic;
++      o_glyph_disp            : out std_logic;
++      o_glyph_hires           : out std_logic;
+       
+       i_ula_clip_x1           : in std_logic_vector(7 downto 0);
+       i_ula_clip_x2           : in std_logic_vector(7 downto 0);
+@@ -469,6 +472,17 @@ begin
+    
+    pixel_en <= (shift_reg(15) xor (attr_active(7) and flash_cnt(4) and (not i_ulanext_en) and not i_ulap_en)) and not border_active_d;
+    
++   -- glyph_tap: with ula_pixel
++
++   process (i_CLK_14)
++   begin
++      if falling_edge(i_CLK_14) then
++         o_glyph_ink <= pixel_en;
++         o_glyph_disp <= not border_active_d;
++         o_glyph_hires <= screen_mode_r(2);
++      end if;
++   end process;
++
+    -- Flash Counter
+    
+    process (i_CLK_7)
+diff --git a/cores/zxnext/src/video/zxula_timing.vhd b/cores/zxnext/src/video/zxula_timing.vhd
+index de00456..1480f05 100644
+--- a/cores/zxnext/src/video/zxula_timing.vhd
++++ b/cores/zxnext/src/video/zxula_timing.vhd
+@@ -57,6 +57,8 @@ entity zxula_timing is
+       
+       o_hdmi_pixel_en    : out std_logic;                     -- pixel available for hdmi
+       o_hdmi_frame_lock  : out std_logic;                     -- first pixel of hdmi frame should not be emitted before this time
++      o_hd_pixel_en      : out std_logic;                     -- pixel of the 320x256 window
++      o_hd_top           : out std_logic;                     -- before its first line
+       
+       o_hc_ula           : out unsigned(8 downto 0);          -- ula horizontal count
+       o_vc_ula           : out unsigned(8 downto 0);          -- ula vertical count
+@@ -495,6 +497,24 @@ begin
+    
+    o_hdmi_frame_lock <= hdmi_frame_lock;
+ 
++   -- 1080p window
++
++   process (i_CLK_7)
++   begin
++      if rising_edge(i_CLK_7) then
++         if (hc >= c_min_hactive - 32) and (hc < c_min_hactive + 288) and (vc >= c_min_vactive - 32) and (vc < c_min_vactive + 224) then
++            o_hd_pixel_en <= '1';
++         else
++            o_hd_pixel_en <= '0';
++         end if;
++         if (vc = c_min_vactive - 33) and (max_hc = '1') then
++            o_hd_top <= '1';
++         else
++            o_hd_top <= '0';
++         end if;
++      end if;
++   end process;
++
+    -- pixel counters
+    
+    -- ula
+diff --git a/cores/zxnext/src/zxnext.vhd b/cores/zxnext/src/zxnext.vhd
+index 970c4fe..d518b8b 100644
+--- a/cores/zxnext/src/zxnext.vhd
++++ b/cores/zxnext/src/zxnext.vhd
+@@ -181,6 +181,24 @@ entity zxnext is
+       o_HDMI_RESET         : out std_logic;
+       o_HDMI_PIXEL         : out std_logic;                       -- pixel available
+       o_HDMI_LOCK          : out std_logic;                       -- frame lock
++
++      o_HD_ON              : out std_logic;                       -- 1080p test picture wanted
++      i_HD_ON              : in std_logic;                        -- and is on
++      i_HD_SLIP            : in std_logic;
++      o_HD_TEST            : out std_logic;
++      o_HD_TOP             : out std_logic;                       -- CLK_7: before the 1080p window's first line
++      o_HD_PIXEL           : out std_logic;                       -- o_RGB is a half pixel of it
++
++      o_GLYPH_ROW_EN       : out std_logic;                       -- glyph_recog's results, CLK_28
++      o_GLYPH_ROW          : out std_logic_vector(4 downto 0);
++      o_GLYPH_WIDTH        : out std_logic_vector(3 downto 0);
++      o_GLYPH_HIRES        : out std_logic;
++      o_GLYPH_SLOT_EN      : out std_logic;
++      o_GLYPH_CELL_EN      : out std_logic;
++      o_GLYPH_CELL         : out std_logic_vector(7 downto 0);
++      o_GLYPH_CHAR         : out std_logic_vector(6 downto 0);
++      o_GLYPH_INK          : out std_logic_vector(8 downto 0);
++      o_GLYPH_PAPER        : out std_logic_vector(8 downto 0);
+       
+       -- AUDIO
+       
+@@ -1067,6 +1085,42 @@ architecture rtl of zxnext is
+    signal sprite_pixel_en        : std_logic;
+    
+    signal sc                     : std_logic_vector(1 downto 0);
++
++   signal glyph_sw               : std_logic := '1';
++   signal hd_on                  : std_logic := '0';
++   signal hd_wanted              : std_logic;
++   signal hd_test                : std_logic := '0';
++   signal hd_pixel_en            : std_logic;
++   signal hd_pixel_d             : std_logic_vector(1 to 7) := (others => '0');
++   signal glyph_index            : std_logic_vector(5 downto 0) := (others => '0');
++   signal glyph_stat_dat         : std_logic_vector(7 downto 0);
++   signal glyph_gate_on          : std_logic;
++   signal glyph_en               : std_logic;
++   signal glyph_fetch            : std_logic;
++   signal glyph_fetch_rom        : std_logic;
++   signal glyph_ula_ink          : std_logic;
++   signal glyph_ula_disp         : std_logic;
++   signal glyph_ula_hires        : std_logic;
++   signal glyph_lores_2          : std_logic;
++   signal glyph_other_2          : std_logic;
++   signal glyph_line             : std_logic;
++   signal glyph_y                : std_logic_vector(7 downto 0);
++   signal glyph_hires            : std_logic;
++   signal glyph_px_en            : std_logic;
++   signal glyph_px_ink           : std_logic;
++   signal glyph_px_rgb           : std_logic_vector(8 downto 0);
++   signal glyph_px_other         : std_logic;
++   signal glyph_row_en           : std_logic;
++   signal glyph_row              : std_logic_vector(4 downto 0);
++   signal glyph_width            : std_logic_vector(3 downto 0);
++   signal glyph_row_hires        : std_logic;
++   signal glyph_slot_en          : std_logic;
++   signal glyph_cell_en          : std_logic;
++   signal glyph_cell             : std_logic_vector(7 downto 0);
++   signal glyph_char             : std_logic_vector(6 downto 0);
++   signal glyph_ink              : std_logic_vector(8 downto 0);
++   signal glyph_paper            : std_logic_vector(8 downto 0);
++   signal glyph_end              : std_logic;
+    signal tm_mem_bank7           : std_logic;
+    signal tm_vram_a              : std_logic_vector(13 downto 0);
+    signal tm_vram_rd             : std_logic;
+@@ -5070,6 +5124,9 @@ end generate;
+       o_ula_pixel             => ula_pixel,
+       o_ula_select_bgnd       => ula_select_bgnd,
+       o_ula_clipped           => ula_clipped,
++      o_glyph_ink             => glyph_ula_ink,
++      o_glyph_disp            => glyph_ula_disp,
++      o_glyph_hires           => glyph_ula_hires,
+       
+       i_ula_clip_x1           => ula_clip_x1_0,
+       i_ula_clip_x2           => ula_clip_x2_0,
+@@ -6124,6 +6181,12 @@ end generate;
+                
+                when X"7F" =>
+                   nr_7f_user_register_0 <= nr_wr_dat;
++
++               when X"EE" =>
++                  glyph_sw <= nr_wr_dat(0);
++
++               when X"EF" =>
++                  glyph_index <= nr_wr_dat(5 downto 0);
+                
+ --             when X"80" =>
+ --                nr_80_we <= '1';
+@@ -6788,6 +6851,12 @@ end generate;
+ 
+             when X"7F" =>
+                port_253b_dat <= nr_7f_user_register_0;
++
++            when X"EE" =>
++               port_253b_dat <= "10" & hd_test & i_HD_ON & i_HD_SLIP & hd_wanted & glyph_gate_on & glyph_sw;
++
++            when X"EF" =>
++               port_253b_dat <= glyph_stat_dat;
+                
+             when X"80" =>
+                port_253b_dat <= nr_80_expbus;
+@@ -7528,6 +7597,8 @@ end generate;
+       
+       o_hdmi_pixel_en    => hdmi_pixel_en,
+       o_hdmi_frame_lock  => hdmi_frame_lock,
++      o_hd_pixel_en      => hd_pixel_en,
++      o_hd_top           => o_HD_TOP,
+       
+       o_hc_ula           => hc,
+       o_vc_ula           => vc,
+@@ -7678,6 +7749,7 @@ end generate;
+          rgb_blank_n_1   <= rgb_blank_n;
+          rgb_hsync_n_1   <= rgb_hsync_n;
+          hdmi_pixel_en_1 <= hdmi_pixel_en;
++         hd_pixel_d(1) <= hd_pixel_en;                       -- this stage is a CLK_7 one, as for hdmi_pixel_en
+       
+       end if;
+    end process;
+@@ -8202,12 +8274,142 @@ end generate;
+          end if;
+          
+          hdmi_pixel_en_7 <= hdmi_pixel_en_6;
++         hd_pixel_d(2 to 7) <= hd_pixel_d(1 to 6);
+          
+       end if;
+    end process;
+    
+    -- total delay is four * CLK_7 cycles
+ 
++   ------------------------------------------------------------
++   -- GLYPH RECOGNISER ----------------------------------------
++   ------------------------------------------------------------
++
++   -- opcode fetches from the machine's own ROM (or alternate rom): same terms as the memory decode above
++
++   glyph_fetch <= '1' when cpu_m1_n = '0' and cpu_mreq_n = '0' and cpu_rd_n = '0' else '0';
++   glyph_fetch_rom <= '1' when sram_pre_override(0) = '1' and divmmc_rom_en = '0' and divmmc_ram_en = '0' and sram_layer2_map_en = '0'
++                               and sram_romcs = '0' and not (bootrom_en = '1' and cpu_a(15 downto 13) = "000") else '0';
++
++   glyph_gate_mod: entity work.glyph_gate
++   port map
++   (
++      i_CLK       => i_CLK_28,
++      i_reset     => reset,
++      i_config    => nr_03_config_mode,
++      i_type      => nr_03_machine_type,
++      i_timing    => nr_03_machine_timing,
++      i_locked    => port_7ffd_locked,
++      i_romlock   => nr_8c_altrom(5 downto 4),
++      i_fetch     => glyph_fetch,
++      i_fetch_rom => glyph_fetch_rom,
++      i_nr_we     => cpu_requester_0 or cpu_requester_1,
++      o_on        => glyph_gate_on
++   );
++
++   glyph_en <= glyph_sw and glyph_gate_on;
++
++   process (i_CLK_28)
++   begin
++      if rising_edge(i_CLK_28) then
++         if reset = '1' then
++            hd_on <= '0';
++            hd_test <= '0';
++         elsif nr_wr_en = '1' and nr_wr_reg = X"EE" then
++            hd_on <= nr_wr_dat(2);
++            hd_test <= nr_wr_dat(5);
++         end if;
++      end if;
++   end process;
++
++   hd_wanted <= hd_on or not eff_nr_05_scandouble_en;      -- changes at a frame, as the VGA side
++   o_HD_ON <= hd_wanted;
++   o_HD_TEST <= hd_test;
++   o_HD_PIXEL <= hd_pixel_d(7);
++
++   o_GLYPH_ROW_EN <= glyph_row_en;
++   o_GLYPH_ROW <= glyph_row;
++   o_GLYPH_WIDTH <= glyph_width;
++   o_GLYPH_HIRES <= glyph_row_hires;
++   o_GLYPH_SLOT_EN <= glyph_slot_en;
++   o_GLYPH_CELL_EN <= glyph_cell_en;
++   o_GLYPH_CELL <= glyph_cell;
++   o_GLYPH_CHAR <= glyph_char;
++   o_GLYPH_INK <= glyph_ink;
++   o_GLYPH_PAPER <= glyph_paper;
++
++   -- anything but the plain ula pixel is shown (or could be mixed in) here
++
++   process (i_CLK_14)
++   begin
++      if rising_edge(i_CLK_14) then
++         glyph_lores_2 <= lores_pixel_en_1;
++      end if;
++   end process;
++
++   glyph_other_2 <= '1' when sprite_transparent = '0' or layer2_transparent = '0' or tm_transparent = '0' or ula_en_2 = '0' or ula_clipped_2 = '1'
++                             or glyph_lores_2 = '1' or layer_priorities_2(2 downto 1) = "11"
++                             or (ula_stencil_mode_2 = '1' and tm_en_2 = '1') else '0';
++
++   glyph_tap_mod: entity work.glyph_tap
++   port map
++   (
++      i_CLK_28    => i_CLK_28,
++      i_CLK_14    => i_CLK_14,
++      i_sc0       => sc(0),
++      i_ink       => glyph_ula_ink,
++      i_disp      => glyph_ula_disp,
++      i_hires     => glyph_ula_hires,
++      i_vc        => std_logic_vector(vc),
++      i_rgb       => rgb_out_2,
++      i_other     => glyph_other_2,
++      o_line      => glyph_line,
++      o_y         => glyph_y,
++      o_hires     => glyph_hires,
++      o_px_en     => glyph_px_en,
++      o_ink       => glyph_px_ink,
++      o_rgb       => glyph_px_rgb,
++      o_other     => glyph_px_other
++   );
++
++   glyph_recog_mod: entity work.glyph_recog
++   port map
++   (
++      i_CLK       => i_CLK_28,
++      i_gate      => glyph_en,
++      i_line      => glyph_line,
++      i_y         => glyph_y,
++      i_hires     => glyph_hires,
++      i_px_en     => glyph_px_en,
++      i_ink       => glyph_px_ink,
++      i_rgb       => glyph_px_rgb,
++      i_other     => glyph_px_other,
++      o_row_en    => glyph_row_en,
++      o_row       => glyph_row,
++      o_width     => glyph_width,
++      o_cell_en   => glyph_cell_en,
++      o_cell      => glyph_cell,
++      o_char      => glyph_char,
++      o_ink       => glyph_ink,
++      o_paper     => glyph_paper,
++      o_end       => glyph_end,
++      o_hires     => glyph_row_hires,
++      o_slot_en   => glyph_slot_en
++   );
++
++   glyph_stat_mod: entity work.glyph_stat
++   port map
++   (
++      i_CLK       => i_CLK_28,
++      i_row_en    => glyph_row_en,
++      i_row       => glyph_row,
++      i_width     => glyph_width,
++      i_cell_en   => glyph_cell_en,
++      i_end       => glyph_end,
++      i_index     => glyph_index,
++      o_data      => glyph_stat_dat
++   );
++
+    ------------------------------------------------------------
+    -- XILINX PERIPHERALS --------------------------------------
+    ------------------------------------------------------------
+diff --git a/cores/zxnext/src/zxnext_top_issue5.vhd b/cores/zxnext/src/zxnext_top_issue5.vhd
+index 2088dc2..da00b4c 100644
+--- a/cores/zxnext/src/zxnext_top_issue5.vhd
++++ b/cores/zxnext/src/zxnext_top_issue5.vhd
+@@ -30,7 +30,7 @@ use ieee.std_logic_unsigned.all;
+ library UNISIM;
+ use UNISIM.VComponents.all;
+ 
+-entity zxnext_top_issue5 is
++entity n3_nextgl is
+    generic (
+       g_machine_id      : unsigned(7 downto 0)   := X"0A";         -- X"0A" = ZX Spectrum Next, X"FA" = Anti Brick (reset disabled, bootrom)
+       g_video_def       : unsigned(4 downto 0)   := "10" & "000";  -- video mode default, "01" instead of "10" if g_enable_50_in_60 = 0
+@@ -203,7 +203,7 @@ entity zxnext_top_issue5 is
+    );
+ end entity;
+ 
+-architecture rtl of zxnext_top_issue5 is
++architecture rtl of n3_nextgl is
+ 
+    component ps2_mouse
+    port
+@@ -449,6 +449,36 @@ architecture rtl of zxnext_top_issue5 is
+    signal zxn_hdmi_reset         : std_logic;
+    signal zxn_hdmi_pixel_en      : std_logic;
+    signal zxn_hdmi_lock          : std_logic;
++
++   signal zxn_hd_on              : std_logic;
++   signal hd_want                : std_logic := '0';
++   signal hd_slip_0, hd_slip_1   : std_logic := '0';
++   signal hd_on_0, hd_on_1       : std_logic := '0';
++   signal raw_27, raw_135        : std_logic;
++   signal CLK_PIX, CLK_PIX5      : std_logic;
++   signal hd_clk_rst             : std_logic;
++   signal hd_sel, hd_60          : std_logic;
++   signal hd_rst, hd_ser_rst     : std_logic;
++   signal hd_sel_0, hd_sel_1     : std_logic := '0';
++   signal hd_slip                : std_logic;
++   signal hd_r, hd_g, hd_b       : std_logic_vector(9 downto 0);
++   signal pix_r, pix_g, pix_b    : std_logic_vector(9 downto 0);
++   signal zxn_hd_test            : std_logic;
++   signal zxn_hd_top             : std_logic;
++   signal zxn_hd_pixel           : std_logic;
++   signal zxn_glyph_row_en, zxn_glyph_hires, zxn_glyph_slot_en, zxn_glyph_cell_en : std_logic;
++   signal zxn_glyph_row          : std_logic_vector(4 downto 0);
++   signal zxn_glyph_width        : std_logic_vector(3 downto 0);
++   signal zxn_glyph_cell         : std_logic_vector(7 downto 0);
++   signal zxn_glyph_char         : std_logic_vector(6 downto 0);
++   signal zxn_glyph_ink          : std_logic_vector(8 downto 0);
++   signal zxn_glyph_paper        : std_logic_vector(8 downto 0);
++   signal hd_shown, hd_lock      : std_logic;
++   signal hd_sel_14_0, hd_sel_14_1  : std_logic := '0';
++   signal st_buf_we, hd_buf_we, buf_we : std_logic;
++   signal st_buf_waddr, hd_buf_waddr, buf_waddr : std_logic_vector(16 downto 0);
++   signal st_buf_raddr, hd_buf_raddr, buf_raddr : std_logic_vector(16 downto 0);
++   signal buf_rdata              : std_logic_vector(8 downto 0);
+    
+    signal hdmi_min_hactive       : unsigned(9 downto 0);
+    signal hdmi_min_hsync         : unsigned(9 downto 0);
+@@ -1010,6 +1040,8 @@ begin
+       
+       o_CLK_HDMI_27    => CLK_HDMI,
+       o_CLK_HDMI_135   => CLK_HDMIx5,
++      o_raw_27         => raw_27,
++      o_raw_135        => raw_135,
+       o_CLK_HDMI_135_N => CLK_HDMIx5_n, -- not actually needed on Xilinx A7 (vivado eliminates it)
+ 
+       -- System Clocks (variable)
+@@ -2059,6 +2091,11 @@ end generate;
+       
+       o_rgb            => toHDMI_rgb,
+ 
++      o_buf_we         => st_buf_we,
++      o_buf_waddr      => st_buf_waddr,
++      o_buf_raddr      => st_buf_raddr,
++      i_buf_rdata      => buf_rdata,
++
+       -- hdmi configuration
+       
+       i_HACTIVE        => std_logic_vector(hdmi_min_hactive),
+@@ -2104,18 +2141,141 @@ end generate;
+       O_BLUE         => tdms_b
+    );
+ 
+-   hdmio: entity work.hdmi_out_xilinx_a7
+-   port map (
+-      clock_pixel_i     => CLK_HDMI,
+-      clock_tdms_i      => CLK_HDMIx5,
+-      clock_tdms_n_i    => CLK_HDMIx5_n,
+-      red_i             => tdms_r,
+-      green_i           => tdms_g,
+-      blue_i            => tdms_b,
+-      tmds_out_p        => hdmi_p_o,
+-      tmds_out_n        => hdmi_n_o
++   -- 1080p (HDMI mode and scandoubler off, or nextreg EE bit 2) or the stock picture
++
++   process (CLK_50)
++   begin
++      if rising_edge(CLK_50) then
++         hd_want <= zxn_hd_on and hdmi_en;             -- synchronized in hd_clocks
++      end if;
++   end process;
++
++   HDCLK : entity work.hd_clocks
++   port map
++   (
++      i_CLK_50       => CLK_50,
++      i_CLK_27       => CLK_HDMI,
++      i_raw_27       => raw_27,
++      i_raw_135      => raw_135,
++      i_hd           => hd_want,
++      i_60           => hdmi_is_60,
++      o_CLK_PIX      => CLK_PIX,
++      o_CLK_PIX5     => CLK_PIX5,
++      o_rst          => hd_clk_rst,
++      o_hd           => hd_sel,
++      o_60           => hd_60
++   );
++
++   hd_rst <= hd_clk_rst or not hd_sel or not hdmi_reset_async_n;
++   hd_ser_rst <= hd_clk_rst or not clk_hdmi_valid;
++
++   -- the picture buffer: the stock 80K ring, or the 1080p window of every second ZX frame
++
++   HDWIN : entity work.hd_win
++   port map
++   (
++      i_CLK_14       => CLK_14,
++      i_top          => zxn_hd_top,
++      i_px_en        => zxn_hd_pixel,
++      o_shown        => hd_shown,
++      o_lock         => hd_lock,
++      o_we           => hd_buf_we,
++      o_waddr        => hd_buf_waddr
++   );
++
++   process (CLK_14)
++   begin
++      if rising_edge(CLK_14) then
++         hd_sel_14_0 <= hd_sel;
++         hd_sel_14_1 <= hd_sel_14_0;
++      end if;
++   end process;
++
++   buf_we <= hd_buf_we when hd_sel_14_1 = '1' else st_buf_we;
++   buf_waddr <= hd_buf_waddr when hd_sel_14_1 = '1' else st_buf_waddr;
++   buf_raddr <= hd_buf_raddr when hd_sel_1 = '1' else st_buf_raddr;
++
++   HDBUF : entity work.hd_buf
++   port map
++   (
++      i_CLK_W        => CLK_14,
++      i_we           => buf_we,
++      i_waddr        => buf_waddr,
++      i_wdata        => zxn_rgb,
++      i_CLK_R        => CLK_PIX,
++      i_raddr        => buf_raddr,
++      o_rdata        => buf_rdata
++   );
++
++   HDOUT : entity work.hd_out
++   port map
++   (
++      i_CLK_28       => CLK_28,
++      i_shown        => hd_shown,
++      i_row_en       => zxn_glyph_row_en,
++      i_row          => zxn_glyph_row,
++      i_width        => zxn_glyph_width,
++      i_hires        => zxn_glyph_hires,
++      i_slot_en      => zxn_glyph_slot_en,
++      i_cell_en      => zxn_glyph_cell_en,
++      i_cell         => zxn_glyph_cell,
++      i_char         => zxn_glyph_char,
++      i_ink          => zxn_glyph_ink,
++      i_paper        => zxn_glyph_paper,
++      i_aud_l        => zxn_audio_L,
++      i_aud_r        => zxn_audio_R,
++      i_sound        => zxn_hdmi_audio,
++      i_CLK          => CLK_PIX,
++      i_rst          => hd_rst,
++      i_60           => hd_60,
++      i_lock         => hd_lock,
++      i_test         => zxn_hd_test,
++      o_slip         => hd_slip,
++      o_raddr        => hd_buf_raddr,
++      i_rdata        => buf_rdata,
++      o_red          => hd_r,
++      o_green        => hd_g,
++      o_blue         => hd_b,
++      o_hs           => open,
++      o_vs           => open,
++      o_de           => open,
++      o_rgb          => open
+    );
+ 
++   process (CLK_PIX)
++   begin
++      if rising_edge(CLK_PIX) then
++         hd_sel_0 <= hd_sel;
++         hd_sel_1 <= hd_sel_0;
++         if hd_sel_1 = '1' then
++            pix_r <= hd_r; pix_g <= hd_g; pix_b <= hd_b;
++         else
++            pix_r <= tdms_r; pix_g <= tdms_g; pix_b <= tdms_b;
++         end if;
++      end if;
++   end process;
++
++   HDSER : entity work.hd_ser
++   port map
++   (
++      i_CLK_PIX      => CLK_PIX,
++      i_CLK_PIX5     => CLK_PIX5,
++      i_rst          => hd_ser_rst,
++      i_red          => pix_r,
++      i_green        => pix_g,
++      i_blue         => pix_b,
++      o_tmds_p       => hdmi_p_o,
++      o_tmds_n       => hdmi_n_o
++   );
++
++   process (CLK_28)
++   begin
++      if rising_edge(CLK_28) then
++         hd_slip_0 <= hd_slip; hd_slip_1 <= hd_slip_0;
++         hd_on_0 <= hd_sel; hd_on_1 <= hd_on_0;
++      end if;
++   end process;
++
+    ------------------------------------------------------------
+    -- BUTTONS, JOYSTICKS, MOUSE, KEYBOARD ---------------------
+    ------------------------------------------------------------
+@@ -2866,6 +3026,23 @@ end generate;
+       o_HDMI_RESET         => zxn_hdmi_reset,
+       o_HDMI_PIXEL         => zxn_hdmi_pixel_en,
+       o_HDMI_LOCK          => zxn_hdmi_lock,
++
++      o_HD_ON              => zxn_hd_on,
++      i_HD_ON              => hd_on_1,
++      i_HD_SLIP            => hd_slip_1,
++      o_HD_TEST            => zxn_hd_test,
++      o_HD_TOP             => zxn_hd_top,
++      o_HD_PIXEL           => zxn_hd_pixel,
++      o_GLYPH_ROW_EN       => zxn_glyph_row_en,
++      o_GLYPH_ROW          => zxn_glyph_row,
++      o_GLYPH_WIDTH        => zxn_glyph_width,
++      o_GLYPH_HIRES        => zxn_glyph_hires,
++      o_GLYPH_SLOT_EN      => zxn_glyph_slot_en,
++      o_GLYPH_CELL_EN      => zxn_glyph_cell_en,
++      o_GLYPH_CELL         => zxn_glyph_cell,
++      o_GLYPH_CHAR         => zxn_glyph_char,
++      o_GLYPH_INK          => zxn_glyph_ink,
++      o_GLYPH_PAPER        => zxn_glyph_paper,
+       
+       -- AUDIO
+       
