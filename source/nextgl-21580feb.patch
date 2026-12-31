@@ -53,10 +53,10 @@ index 0000000000000000000000000000000000000000..ae757a36ae394f051a2c50039a1a09d2
 +end architecture;
 diff --git a/cores/zxnext/src/glyph/glyph_recog.vhd b/cores/zxnext/src/glyph/glyph_recog.vhd
 new file mode 100644
-index 0000000000000000000000000000000000000000..409e5ea66c59dee6ac0648bd6bb4cddae271edf1
+index 0000000000000000000000000000000000000000..637a988b19032b22f436fac885f00454518b0dc2
 --- /dev/null
 +++ b/cores/zxnext/src/glyph/glyph_recog.vhd
-@@ -0,0 +1,712 @@
+@@ -0,0 +1,714 @@
 +-- SPDX-License-Identifier: GPL-3.0-or-later
 +-- glyph_recog: finds NextZXOS text in the ULA picture. Behaviour = glyph/recog.py (row, groups), checked by sim/cosim.py.
 +--
@@ -119,6 +119,7 @@ index 0000000000000000000000000000000000000000..409e5ea66c59dee6ac0648bd6bb4cdda
 +   constant c_GRID   : integer := 3;                        -- glyph/recog.py explains these
 +   constant c_SLIP   : integer := 9;
 +   constant c_FREE   : integer := 24;
++   constant c_EDGE   : integer := 12;
 +   constant c_LEAVE  : integer := 2;
 +   constant c_LINE   : std_logic_vector(6 downto 0) := "1011111";
 +   constant c_STRIPE : std_logic_vector(6 downto 0) := "0001100";
@@ -481,6 +482,7 @@ index 0000000000000000000000000000000000000000..409e5ea66c59dee6ac0648bd6bb4cdda
 +            cs := to_signed(c_FREE, 12);
 +            if m(w) = 0 then cs := to_signed(c_GRID, 12); end if;
 +            ch := cs;
++            if xs(6) = 1 then ch := to_signed(c_EDGE, 12); end if;
 +            if m(w) = 0 and w = to_integer(prev_w) and line6 = '0' then ch := (others => '0'); end if;
 +            n_s := a6 - cs; n_h := a6 - ch;
 +            if hit6 = '1' and (new_sw = 0 or n_s >= new_s) then new_s <= n_s; new_sw <= to_unsigned(w, 4); end if;
@@ -8289,6 +8291,230 @@ index 0000000000000000000000000000000000000000..b5ff5cc7bda49d604f3847cb6b069036
 +# The SRAM's pins: their registers sit in the pins themselves, so a build's layout can't move them (the stock core leaves them anywhere, with no
 +# limit and no report). The data pins stay as they are: they have 5.8 ns or more on both sides of the write pulse. Check: OLOGIC in util.rpt, 26 more than without this; ram.*.max and .min
 +set_property IOB TRUE [get_ports {ram_addr_o[*] ram_cs_n_o ram_oe_n_o ram_we_n_o ram_lb_n_o ram_ub_n_o}]
+diff --git a/cores/zxnext/src/glyph/hd_box.vhd b/cores/zxnext/src/glyph/hd_box.vhd
+new file mode 100644
+index 0000000000000000000000000000000000000000..e703b3de2e4c27df553e979bc5ebed84ab5f99e9
+--- /dev/null
++++ b/cores/zxnext/src/glyph/hd_box.vhd
+@@ -0,0 +1,133 @@
++-- SPDX-License-Identifier: GPL-3.0-or-later
++-- hd_box: after NMI+2, 3, 7, O or P a small box over the picture says what is on now. Drawn into the pixels on their way to the shared picture memory,
++-- so it shows in the normal HDMI picture, in 1080p and in 720p (not on VGA). Programs see nothing of it.
++--   Three lines: picture and its rate, the Spectrum's rate; letters, or in the normal picture the scanlines; the HDMI volume.
++-- 240 x 32 of the Next's pixels, 8 inside the 256 x 192 screen: every picture shows that place. Letters that hd_draw would put there are held back (o_cell_en).
++-- Everything changes at i_top only, so a frame has all of the box or none. About 2 s; about 4 s after NMI+2 and 3, as a display needs time to find the new picture.
++library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
++use work.hd_boxfont.all;
++
++entity hd_box is
++   port
++   (
++      i_CLK_14       : in std_logic;
++      i_top          : in std_logic;                        -- one CLK_7, before the window's first line
++      i_px_en        : in std_logic;                        -- a half pixel of the window, 640 a line
++      i_rgb          : in std_logic_vector(8 downto 0);
++      o_rgb          : out std_logic_vector(8 downto 0);
++
++      i_key          : in std_logic;                        -- these two change once for each key
++      i_key_long     : in std_logic;
++      i_hd           : in std_logic;                        -- what is on
++      i_720          : in std_logic;
++      i_60           : in std_logic;
++      i_spec_60      : in std_logic;
++      i_smooth       : in std_logic;
++      i_scanlines    : in std_logic_vector(1 downto 0);
++      i_sound        : in std_logic;
++      i_vol          : in std_logic_vector(2 downto 0);
++
++      i_row          : in std_logic_vector(4 downto 0);     -- the recogniser's letters
++      i_hires        : in std_logic;
++      i_x            : in std_logic_vector(8 downto 0);
++      i_w            : in std_logic_vector(3 downto 0);
++      i_cell_en      : in std_logic;
++      o_cell_en      : out std_logic
++   );
++end entity;
++
++architecture rtl of hd_box is
++   constant X0       : integer := 64 + 16;                  -- window, half pixels
++   constant Y0       : integer := 32 + 8;
++   signal top_d      : std_logic := '0';
++   signal x          : unsigned(9 downto 0) := (others => '0');
++   signal y          : unsigned(8 downto 0) := (others => '0');
++   signal k, l       : std_logic_vector(2 downto 0) := "000";
++   signal want       : unsigned(7 downto 0) := (others => '0');      -- frames left
++   signal on_q       : std_logic := '0';
++   signal pic        : integer range 0 to 5 := 0;
++   signal spec60     : std_logic := '0';
++   signal vol        : unsigned(2 downto 0) := "000";
++   signal kind       : integer range 0 to 5 := 0;
++   signal in_box     : std_logic;
++   signal ink        : std_logic;
++   attribute async_reg : string;
++   attribute async_reg of k : signal is "true";
++   attribute async_reg of l : signal is "true";
++begin
++
++   process (i_CLK_14)
++   begin
++      if rising_edge(i_CLK_14) then
++         top_d <= i_top;
++         k <= k(1 downto 0) & i_key;
++         l <= l(1 downto 0) & i_key_long;
++         if i_top = '1' and top_d = '0' then
++            x <= (others => '0');
++            y <= (others => '0');
++            if want /= 0 then on_q <= '1'; want <= want - 1; else on_q <= '0'; end if;
++            if i_hd = '0' then pic <= 0; elsif i_720 = '1' then pic <= 4; else pic <= 2; end if;
++            if i_60 = '1' then
++               if i_hd = '0' then pic <= 1; elsif i_720 = '1' then pic <= 5; else pic <= 3; end if;
++            end if;
++            spec60 <= i_spec_60;
++            vol <= unsigned(i_vol);
++            if i_sound = '0' then vol <= "000"; end if;
++            if i_hd = '0' then kind <= 2 + to_integer(unsigned(i_scanlines)); elsif i_smooth = '1' then kind <= 1; else kind <= 0; end if;
++         elsif i_px_en = '1' then
++            if x = 639 then x <= (others => '0'); y <= y + 1; else x <= x + 1; end if;
++         end if;
++         if l(2) /= l(1) then
++            want <= to_unsigned(240, 8);
++         elsif k(2) /= k(1) and want < 120 then
++            want <= to_unsigned(120, 8);
++         end if;
++      end if;
++   end process;
++
++   in_box <= '1' when on_q = '1' and x >= X0 and x < X0 + 480 and y >= Y0 and y < Y0 + 32 else '0';
++
++   process (x, y, pic, spec60, vol, kind)
++      variable cx    : unsigned(9 downto 0);                -- from the first letter on
++      variable cy    : unsigned(4 downto 0);
++      variable col   : integer range 0 to 63;
++      variable r     : unsigned(2 downto 0);
++      variable c     : code_t;
++      variable there : boolean;
++      variable n     : integer range 0 to 2;                -- the line
++   begin
++      cx := x - (X0 + 16);
++      cy := resize(y - Y0, 5);
++      col := to_integer(cx(9 downto 4));
++      if cy >= 22 then n := 2; r := resize(cy - 22, 3); elsif cy >= 12 then n := 1; r := resize(cy - 12, 3); else n := 0; r := resize(cy - 2, 3); end if;
++      there := col < 28 and ((cy >= 2 and cy < 10) or (cy >= 12 and cy < 20) or (cy >= 22 and cy < 30));
++      c := 0;
++      if n = 0 then
++         if col < 11 then
++            c := W_PIC(pic * 16 + col);
++         elsif col >= 12 and col < 28 then
++            if spec60 = '1' then c := W_SPEC(16 + col - 12); else c := W_SPEC(col - 12); end if;
++         end if;
++      elsif col < 16 then
++         if n = 1 then c := W_KIND(kind * 16 + col); else c := W_VOL(to_integer(vol) * 16 + col); end if;
++      end if;
++      ink <= '0';
++      if there then ink <= W_FONT(c * 8 + to_integer(r))(7 - to_integer(cx(3 downto 1))); end if;
++   end process;
++
++   o_rgb <= i_rgb when in_box = '0' else "111111111" when ink = '1' else "000000011";
++
++   -- rows 1 to 4; x and width are the Next's pixels, in hi-res half ones
++   process (i_cell_en, on_q, i_row, i_hires, i_x, i_w)
++      variable a, b  : unsigned(10 downto 0);
++   begin
++      a := resize(unsigned(i_x), 11);
++      b := a + unsigned(i_w);
++      if i_hires = '0' then a := shift_left(a, 1); b := shift_left(b, 1); end if;
++      o_cell_en <= i_cell_en;
++      if on_q = '1' and unsigned(i_row) >= 1 and unsigned(i_row) <= 4 and b > 16 and a < 496 then
++         o_cell_en <= '0';
++      end if;
++   end process;
++
++end architecture;
+diff --git a/cores/zxnext/src/glyph/hd_boxfont.vhd b/cores/zxnext/src/glyph/hd_boxfont.vhd
+new file mode 100644
+index 0000000000000000000000000000000000000000..3adcd8d10c95154292eb7da1b25ae69be6835111
+--- /dev/null
++++ b/cores/zxnext/src/glyph/hd_boxfont.vhd
+@@ -0,0 +1,79 @@
++-- SPDX-License-Identifier: GPL-3.0-or-later
++-- Made by hd1080/mkbox.py: the mode box's letters and words. Don't edit.
++library ieee; use ieee.std_logic_1164.all;
++
++package hd_boxfont is
++   type font_t is array(0 to 279) of std_logic_vector(7 downto 0);
++   constant W_FONT : font_t := (
++      X"00", X"00", X"00", X"00", X"00", X"00", X"00", X"00",   -- space
++      X"78", X"CC", X"DC", X"EC", X"CC", X"CC", X"78", X"00",   -- 0
++      X"30", X"70", X"30", X"30", X"30", X"30", X"FC", X"00",   -- 1
++      X"78", X"CC", X"0C", X"18", X"30", X"60", X"FC", X"00",   -- 2
++      X"78", X"CC", X"0C", X"38", X"0C", X"CC", X"78", X"00",   -- 3
++      X"18", X"38", X"78", X"D8", X"FC", X"18", X"18", X"00",   -- 4
++      X"FC", X"C0", X"F8", X"0C", X"0C", X"CC", X"78", X"00",   -- 5
++      X"38", X"60", X"C0", X"F8", X"CC", X"CC", X"78", X"00",   -- 6
++      X"FC", X"0C", X"18", X"30", X"30", X"30", X"30", X"00",   -- 7
++      X"78", X"CC", X"CC", X"78", X"CC", X"CC", X"78", X"00",   -- 8
++      X"C4", X"CC", X"18", X"30", X"60", X"CC", X"8C", X"00",   -- %
++      X"CC", X"EC", X"FC", X"DC", X"CC", X"CC", X"CC", X"00",   -- N
++      X"CC", X"CC", X"CC", X"FC", X"CC", X"CC", X"CC", X"00",   -- H
++      X"78", X"CC", X"C0", X"78", X"0C", X"CC", X"78", X"00",   -- S
++      X"CC", X"CC", X"CC", X"CC", X"CC", X"78", X"30", X"00",   -- V
++      X"F8", X"CC", X"CC", X"CC", X"CC", X"CC", X"F8", X"00",   -- D
++      X"78", X"30", X"30", X"30", X"30", X"30", X"78", X"00",   -- I
++      X"C6", X"EE", X"FE", X"D6", X"C6", X"C6", X"C6", X"00",   -- M
++      X"00", X"00", X"78", X"0C", X"7C", X"CC", X"7C", X"00",   -- a
++      X"00", X"00", X"78", X"CC", X"C0", X"CC", X"78", X"00",   -- c
++      X"00", X"00", X"78", X"CC", X"FC", X"C0", X"78", X"00",   -- e
++      X"38", X"60", X"60", X"F8", X"60", X"60", X"60", X"00",   -- f
++      X"00", X"00", X"7C", X"CC", X"CC", X"7C", X"0C", X"78",   -- g
++      X"C0", X"C0", X"F8", X"CC", X"CC", X"CC", X"CC", X"00",   -- h
++      X"30", X"00", X"70", X"30", X"30", X"30", X"78", X"00",   -- i
++      X"70", X"30", X"30", X"30", X"30", X"30", X"78", X"00",   -- l
++      X"00", X"00", X"D8", X"FE", X"D6", X"D6", X"C6", X"00",   -- m
++      X"00", X"00", X"F8", X"CC", X"CC", X"CC", X"CC", X"00",   -- n
++      X"00", X"00", X"78", X"CC", X"CC", X"CC", X"78", X"00",   -- o
++      X"00", X"00", X"F8", X"CC", X"CC", X"F8", X"C0", X"C0",   -- p
++      X"00", X"00", X"D8", X"E4", X"C0", X"C0", X"C0", X"00",   -- r
++      X"00", X"00", X"7C", X"C0", X"78", X"0C", X"F8", X"00",   -- s
++      X"60", X"60", X"F8", X"60", X"60", X"60", X"38", X"00",   -- t
++      X"00", X"00", X"CC", X"CC", X"CC", X"CC", X"7C", X"00",   -- u
++      X"00", X"00", X"FC", X"18", X"30", X"60", X"FC", X"00"   -- z
++   );
++   subtype code_t is integer range 0 to 34;
++   type pic_t is array(0 to 95) of code_t;          -- 16 a word
++   constant W_PIC : pic_t := (
++      11, 28, 30, 26, 18, 25, 0, 6, 1, 12, 34, 0, 0, 0, 0, 0,   -- Normal 50Hz
++      11, 28, 30, 26, 18, 25, 0, 7, 1, 12, 34, 0, 0, 0, 0, 0,   -- Normal 60Hz
++      2, 1, 9, 1, 29, 0, 3, 6, 12, 34, 0, 0, 0, 0, 0, 0,   -- 1080p 25Hz
++      2, 1, 9, 1, 29, 0, 4, 1, 12, 34, 0, 0, 0, 0, 0, 0,   -- 1080p 30Hz
++      8, 3, 1, 29, 0, 6, 1, 12, 34, 0, 0, 0, 0, 0, 0, 0,   -- 720p 50Hz
++      8, 3, 1, 29, 0, 7, 1, 12, 34, 0, 0, 0, 0, 0, 0, 0   -- 720p 60Hz
++   );
++   type spec_t is array(0 to 31) of code_t;          -- 16 a word
++   constant W_SPEC : spec_t := (
++      13, 29, 20, 19, 32, 30, 33, 26, 0, 6, 1, 12, 34, 0, 0, 0,   -- Spectrum 50Hz
++      13, 29, 20, 19, 32, 30, 33, 26, 0, 7, 1, 12, 34, 0, 0, 0   -- Spectrum 60Hz
++   );
++   type vol_t is array(0 to 127) of code_t;          -- 16 a word
++   constant W_VOL : vol_t := (
++      12, 15, 17, 16, 0, 14, 28, 25, 33, 26, 20, 0, 28, 21, 21, 0,   -- HDMI Volume off
++      12, 15, 17, 16, 0, 14, 28, 25, 33, 26, 20, 0, 3, 6, 10, 0,   -- HDMI Volume 25%
++      12, 15, 17, 16, 0, 14, 28, 25, 33, 26, 20, 0, 6, 1, 10, 0,   -- HDMI Volume 50%
++      12, 15, 17, 16, 0, 14, 28, 25, 33, 26, 20, 0, 2, 1, 1, 10,   -- HDMI Volume 100%
++      12, 15, 17, 16, 0, 14, 28, 25, 33, 26, 20, 0, 2, 6, 1, 10,   -- HDMI Volume 150%
++      12, 15, 17, 16, 0, 14, 28, 25, 33, 26, 20, 0, 3, 1, 1, 10,   -- HDMI Volume 200%
++      12, 15, 17, 16, 0, 14, 28, 25, 33, 26, 20, 0, 4, 1, 1, 10,   -- HDMI Volume 300%
++      12, 15, 17, 16, 0, 14, 28, 25, 33, 26, 20, 0, 5, 1, 1, 10   -- HDMI Volume 400%
++   );
++   type kind_t is array(0 to 95) of code_t;          -- 16 a word
++   constant W_KIND : kind_t := (
++      28, 30, 24, 22, 24, 27, 18, 25, 0, 25, 20, 32, 32, 20, 30, 31,   -- original letters
++      31, 26, 28, 28, 32, 23, 0, 25, 20, 32, 32, 20, 30, 31, 0, 0,   -- smooth letters
++      31, 19, 18, 27, 25, 24, 27, 20, 31, 0, 28, 21, 21, 0, 0, 0,   -- scanlines off
++      31, 19, 18, 27, 25, 24, 27, 20, 31, 0, 6, 1, 10, 0, 0, 0,   -- scanlines 50%
++      31, 19, 18, 27, 25, 24, 27, 20, 31, 0, 3, 6, 10, 0, 0, 0,   -- scanlines 25%
++      31, 19, 18, 27, 25, 24, 27, 20, 31, 0, 2, 3, 10, 0, 0, 0   -- scanlines 12%
++   );
++end package;
 diff --git a/cores/zxnext/src/glyph/hd_buf.vhd b/cores/zxnext/src/glyph/hd_buf.vhd
 new file mode 100644
 index 0000000000000000000000000000000000000000..9a15eddaf1100ed60c890efe9e9f2b3e48c1dbae
@@ -9761,6 +9987,54 @@ index 0000000000000000000000000000000000000000..54c8c6163892c832c6c6f24458636631
 +      end if;
 +   end process;
 +end architecture;
+diff --git a/cores/zxnext/src/glyph/hd_vol.vhd b/cores/zxnext/src/glyph/hd_vol.vhd
+new file mode 100644
+index 0000000000000000000000000000000000000000..8dd0a63a4422f3c7ac368caf5b3af014ff2d3a57
+--- /dev/null
++++ b/cores/zxnext/src/glyph/hd_vol.vhd
+@@ -0,0 +1,42 @@
++-- SPDX-License-Identifier: GPL-3.0-or-later
++-- hd_vol: the HDMI sound's volume, before both HDMI encoders (the stock one and hd_hdmi). The headphone socket and the speaker don't pass here.
++-- Levels 0-7: off, 25, 50, 100 (as the official core), 150, 200, 300, 400 %. Too loud a sum stays at the highest value, it never wraps.
++library ieee; use ieee.std_logic_1164.all; use ieee.numeric_std.all;
++
++entity hd_vol is
++   port
++   (
++      i_CLK_28       : in std_logic;
++      i_vol          : in std_logic_vector(2 downto 0);
++      i_l            : in std_logic_vector(12 downto 0);
++      i_r            : in std_logic_vector(12 downto 0);
++      o_l            : out std_logic_vector(12 downto 0);          -- two clocks later
++      o_r            : out std_logic_vector(12 downto 0)
++   );
++end entity;
++
++architecture rtl of hd_vol is
++   type k_t is array(0 to 7) of integer range 0 to 16;
++   constant QUARTERS : k_t := (0, 1, 2, 4, 6, 8, 12, 16);
++   signal k          : unsigned(4 downto 0) := to_unsigned(4, 5);
++   signal pl, pr     : unsigned(17 downto 0) := (others => '0');
++   attribute use_dsp : string;
++   attribute use_dsp of pl : signal is "yes";
++   attribute use_dsp of pr : signal is "yes";
++   function top(p : unsigned(17 downto 0)) return std_logic_vector is
++   begin
++      if p(17 downto 15) /= 0 then return "1111111111111"; end if;
++      return std_logic_vector(p(14 downto 2));
++   end function;
++begin
++   process (i_CLK_28)
++   begin
++      if rising_edge(i_CLK_28) then
++         k <= to_unsigned(QUARTERS(to_integer(unsigned(i_vol))), 5);
++         pl <= unsigned(i_l) * k;
++         pr <= unsigned(i_r) * k;
++         o_l <= top(pl);
++         o_r <= top(pr);
++      end if;
++   end process;
++end architecture;
 diff --git a/cores/zxnext/src/glyph/hd_win.vhd b/cores/zxnext/src/glyph/hd_win.vhd
 new file mode 100644
 index 0000000000000000000000000000000000000000..192e29579029d1ac4877ea0424b3b6f97fc40e55
@@ -9817,6 +10091,85 @@ index 0000000000000000000000000000000000000000..b7ac9d8f9f87a33048cbbb32ccc42601
 +# SPDX-License-Identifier: GPL-3.0-or-later
 +# Registered with the coordinator (shared/VERSIONING.md, 2026-12-28), folder nextgl: never change it
 +set_property BITSTREAM.CONFIG.USERID 32'h00000F0B [current_design]
+diff --git a/cores/zxnext/src/input/membrane/emu_fnkeys.vhd b/cores/zxnext/src/input/membrane/emu_fnkeys.vhd
+index 33691940106094a3f7d818abc925b0157c5b1480..7dfa1528c78b873ce8d83ff831cf005f5c64a0db 100644
+--- a/cores/zxnext/src/input/membrane/emu_fnkeys.vhd
++++ b/cores/zxnext/src/input/membrane/emu_fnkeys.vhd
+@@ -48,7 +48,8 @@ entity emu_fnkeys is
+       i_button_reset_n  : in  std_logic;
+       
+       o_fnkeys          : out std_logic_vector(10 downto 1);
+-      o_fnkeys_ext      : out std_logic_vector(4 downto 0)
++      o_fnkeys_ext      : out std_logic_vector(4 downto 0);
++      o_volkeys         : out std_logic_vector(1 downto 0)              -- P, O: HDMI volume up, down
+    );
+ end entity;
+ 
+@@ -60,7 +61,7 @@ architecture rtl of emu_fnkeys is
+    signal timer_set        : std_logic;
+    signal timer_expired    : std_logic;
+    
+-   type state_t is (S_IDLE, S_MF_ROW_A10, S_MF_ROW_A11, S_MF_ROW_A12, S_MF_DONE, S_RESET_CHECK, S_RESET_DONE);
++   type state_t is (S_IDLE, S_MF_ROW_A10, S_MF_ROW_A11, S_MF_ROW_A12, S_MF_ROW_A13, S_MF_DONE, S_RESET_CHECK, S_RESET_DONE);
+    
+    signal state            : state_t;
+    signal next_state       : state_t;
+@@ -71,6 +72,7 @@ architecture rtl of emu_fnkeys is
+    signal cancel_nmi       : std_logic := '0';
+    signal local_fnkeys     : std_logic_vector(10 downto 1) := (others => '0');
+    signal local_fnkeys_ext : std_logic_vector(4 downto 0)  := (others => '0');
++   signal local_volkeys    : std_logic_vector(1 downto 0)  := (others => '0');
+ 
+ begin
+ 
+@@ -79,6 +81,7 @@ begin
+    
+    o_fnkeys <= local_fnkeys;
+    o_fnkeys_ext <= local_fnkeys_ext;
++   o_volkeys <= local_volkeys;
+    
+    --
+    -- timer
+@@ -189,9 +192,12 @@ gen_sm_ext_1: if ENABLE_FN_EXT = '1' generate
+             if i_button_m1_n = '1' then
+                next_state <= S_MF_DONE;
+             else
+-               next_state <= S_MF_ROW_A10;
++               next_state <= S_MF_ROW_A13;
+             end if;
+ 
++         when S_MF_ROW_A13 =>
++            next_state <= S_MF_ROW_A10;
++
+          when S_MF_DONE =>
+             next_state <= S_IDLE;
+          
+@@ -211,7 +217,7 @@ gen_sm_ext_1: if ENABLE_FN_EXT = '1' generate
+       end case;
+    end process;
+    
+-   local_rows <= i_rows when state = S_IDLE else "11111011" when state = S_MF_ROW_A10 else "11110111" when state = S_MF_ROW_A11 else "11101111";
++   local_rows <= i_rows when state = S_IDLE else "11111011" when state = S_MF_ROW_A10 else "11110111" when state = S_MF_ROW_A11 else "11011111" when state = S_MF_ROW_A13 else "11101111";
+    local_cols <= i_cols when state = S_IDLE else (others => '1');
+ 
+ end generate;
+@@ -273,6 +279,8 @@ gen_fnkey_1: if ENABLE_FN_EXT = '1' generate
+             local_fnkeys_ext <= (others => '0');
+          elsif state = S_MF_ROW_A10 then
+             local_fnkeys_ext <= not (i_cols(0) & i_cols(1) & i_cols(2) & i_cols(3) & i_cols(4));
++         elsif state = S_MF_ROW_A13 then
++            local_volkeys <= not (i_cols(0) & i_cols(1));
+          elsif state = S_MF_ROW_A11 then
+             local_fnkeys(5 downto 1) <= not i_cols(4 downto 0);
+          elsif state = S_MF_ROW_A12 then
+@@ -289,6 +297,7 @@ gen_fnkey_1: if ENABLE_FN_EXT = '1' generate
+             -- S_IDLE
+             local_fnkeys <= (others => '0');
+             local_fnkeys_ext <= (others => '0');
++            local_volkeys <= (others => '0');
+          end if;
+       end if;
+    end process;
 diff --git a/cores/zxnext/src/pll/A7-Issue-5-V3/clock_system.vhd b/cores/zxnext/src/pll/A7-Issue-5-V3/clock_system.vhd
 index 00273c6ac0db1857f8dcb8f54894e0591bed0275..36ab01a71e2f058bde6a19f3c023e96d0de0a15f 100644
 --- a/cores/zxnext/src/pll/A7-Issue-5-V3/clock_system.vhd
@@ -9996,10 +10349,10 @@ index de0045615e8986403cc495714c0dc33ef3749369..1480f05bf9073b4ef1604b772e285138
     
     -- ula
 diff --git a/cores/zxnext/src/zxnext.vhd b/cores/zxnext/src/zxnext.vhd
-index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca407327cc 100644
+index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..f4d55002891ae069c3491654eabf0a23146fac7c 100644
 --- a/cores/zxnext/src/zxnext.vhd
 +++ b/cores/zxnext/src/zxnext.vhd
-@@ -181,6 +181,28 @@ entity zxnext is
+@@ -181,6 +181,34 @@ entity zxnext is
        o_HDMI_RESET         : out std_logic;
        o_HDMI_PIXEL         : out std_logic;                       -- pixel available
        o_HDMI_LOCK          : out std_logic;                       -- frame lock
@@ -10009,6 +10362,12 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
 +      i_HD_ON              : in std_logic;                        -- and is on
 +      i_HD_SLIP            : in std_logic;
 +      o_HD_TEST            : out std_logic;
++      i_HD_VOLKEYS         : in std_logic_vector(1 downto 0);     -- NMI+P, NMI+O
++      o_HD_VOL             : out std_logic_vector(2 downto 0);
++      o_HD_KEY             : out std_logic;                       -- change once for each key: show the mode box, long after a new picture
++      o_HD_KEY_LONG        : out std_logic;
++      o_HD_SMOOTH          : out std_logic;
++      o_HD_SPEC_60         : out std_logic;
 +      o_HD_TOP             : out std_logic;                       -- CLK_7: before the 1080p window's first line
 +      o_HD_PIXEL           : out std_logic;                       -- o_RGB is a half pixel of it
 +
@@ -10028,13 +10387,16 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
        
        -- AUDIO
        
-@@ -1067,6 +1089,46 @@ architecture rtl of zxnext is
+@@ -1067,6 +1095,49 @@ architecture rtl of zxnext is
     signal sprite_pixel_en        : std_logic;
     
     signal sc                     : std_logic_vector(1 downto 0);
 +
 +   signal glyph_sw               : std_logic := '1';
 +   signal hd_on                  : std_logic := '0';
++   signal hd_vol                 : unsigned(2 downto 0) := "011";
++   signal hd_volkey_0, hd_volkey_1 : std_logic_vector(1 downto 0) := "00";
++   signal hd_key, hd_key_long    : std_logic := '0';
 +   signal hd_wanted              : std_logic;
 +   signal hd_wanted_d            : std_logic := '0';
 +   signal hd_720                 : std_logic := '0';
@@ -10075,7 +10437,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
     signal tm_mem_bank7           : std_logic;
     signal tm_vram_a              : std_logic_vector(13 downto 0);
     signal tm_vram_rd             : std_logic;
-@@ -5070,6 +5132,9 @@ end generate;
+@@ -5070,6 +5141,9 @@ end generate;
        o_ula_pixel             => ula_pixel,
        o_ula_select_bgnd       => ula_select_bgnd,
        o_ula_clipped           => ula_clipped,
@@ -10085,7 +10447,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
        
        i_ula_clip_x1           => ula_clip_x1_0,
        i_ula_clip_x2           => ula_clip_x2_0,
-@@ -6124,6 +6189,9 @@ end generate;
+@@ -6124,6 +6198,9 @@ end generate;
                 
                 when X"7F" =>
                    nr_7f_user_register_0 <= nr_wr_dat;
@@ -10095,7 +10457,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
                 
  --             when X"80" =>
  --                nr_80_we <= '1';
-@@ -6488,7 +6556,13 @@ end generate;
+@@ -6488,7 +6565,13 @@ end generate;
           if nr_05_we = '1' then
              nr_05_scandouble_en <= nr_wr_dat(0);
           elsif hotkey_scandouble = '1' then
@@ -10110,7 +10472,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
           end if;
        end if;
     end process;
-@@ -6498,7 +6572,7 @@ end generate;
+@@ -6498,7 +6581,7 @@ end generate;
        if rising_edge(i_CLK_28) then
           if nr_09_we = '1' then
              nr_09_scanlines <= nr_wr_dat(1 downto 0);
@@ -10119,10 +10481,13 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
              nr_09_scanlines <= nr_09_scanlines + 1;
           end if;
        end if;
-@@ -6788,6 +6862,12 @@ end generate;
+@@ -6788,6 +6871,15 @@ end generate;
  
              when X"7F" =>
                 port_253b_dat <= nr_7f_user_register_0;
++
++            when X"EA" =>
++               port_253b_dat <= "00000" & std_logic_vector(hd_vol);
 +
 +            when X"EE" =>
 +               port_253b_dat <= "10" & hd_test & (i_HD_ON and not i_HD_SLIP) & hd_720 & hd_wanted & glyph_gate_on & glyph_sw;
@@ -10132,7 +10497,47 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
                 
              when X"80" =>
                 port_253b_dat <= nr_80_expbus;
-@@ -7528,6 +7608,8 @@ end generate;
+@@ -7040,6 +7132,39 @@ end generate;
+    nr_02_soft_reset <= (hotkey_soft_reset and not nr_03_config_mode) or (nr_02_we and nr_wr_dat(0));
+    nr_02_hard_reset <= hotkey_hard_reset or (nr_02_we and nr_wr_dat(1));
+ 
++   -- HDMI volume, and the keys after which the mode box is shown
++
++   process (i_CLK_28)
++   begin
++      if rising_edge(i_CLK_28) then
++         hd_volkey_1 <= hd_volkey_0;
++         hd_volkey_0 <= i_HD_VOLKEYS;
++         if reset = '1' then
++            hd_vol <= "011";
++         elsif nr_wr_en = '1' and nr_wr_reg = X"EA" then
++            hd_vol <= unsigned(nr_wr_dat(2 downto 0));
++         elsif hd_volkey_0(1) = '1' and hd_volkey_1(1) = '0' and hd_vol /= 7 then
++            hd_vol <= hd_vol + 1;
++         elsif hd_volkey_0(0) = '1' and hd_volkey_1(0) = '0' and hd_vol /= 0 then
++            hd_vol <= hd_vol - 1;
++         end if;
++         if nr_11_video_timing(4 downto 3) /= "00" then
++            if hotkey_scandouble = '1' or hotkey_5060 = '1' then
++               hd_key_long <= not hd_key_long;
++            end if;
++            if hotkey_scanlines = '1' or (hd_volkey_0 and not hd_volkey_1) /= "00" then
++               hd_key <= not hd_key;
++            end if;
++         end if;
++      end if;
++   end process;
++
++   o_HD_VOL <= std_logic_vector(hd_vol);
++   o_HD_KEY <= hd_key;
++   o_HD_KEY_LONG <= hd_key_long;
++   o_HD_SMOOTH <= glyph_sw;
++   o_HD_SPEC_60 <= eff_nr_05_5060;
++
+    -- TZX Hot Keys
+ 
+ gen_tzx_hotkey_0: if g_option(12) = '0' generate
+@@ -7528,6 +7653,8 @@ end generate;
        
        o_hdmi_pixel_en    => hdmi_pixel_en,
        o_hdmi_frame_lock  => hdmi_frame_lock,
@@ -10141,7 +10546,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
        
        o_hc_ula           => hc,
        o_vc_ula           => vc,
-@@ -7678,6 +7760,7 @@ end generate;
+@@ -7678,6 +7805,7 @@ end generate;
           rgb_blank_n_1   <= rgb_blank_n;
           rgb_hsync_n_1   <= rgb_hsync_n;
           hdmi_pixel_en_1 <= hdmi_pixel_en;
@@ -10149,7 +10554,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
        
        end if;
     end process;
-@@ -8202,12 +8285,170 @@ end generate;
+@@ -8202,12 +8330,170 @@ end generate;
           end if;
           
           hdmi_pixel_en_7 <= hdmi_pixel_en_6;
@@ -10321,7 +10726,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
     -- XILINX PERIPHERALS --------------------------------------
     ------------------------------------------------------------
 diff --git a/cores/zxnext/src/zxnext_top_issue5.vhd b/cores/zxnext/src/zxnext_top_issue5.vhd
-index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a908090f7a063b 100644
+index 2088dc230fd1d60039f00ca18f65cdbf214044d4..2d3d04a7361386d2f51f1e0999a6b8622aaef697 100644
 --- a/cores/zxnext/src/zxnext_top_issue5.vhd
 +++ b/cores/zxnext/src/zxnext_top_issue5.vhd
 @@ -30,7 +30,7 @@ use ieee.std_logic_unsigned.all;
@@ -10342,7 +10747,7 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
  
     component ps2_mouse
     port
-@@ -449,6 +449,45 @@ architecture rtl of zxnext_top_issue5 is
+@@ -449,6 +449,51 @@ architecture rtl of zxnext_top_issue5 is
     signal zxn_hdmi_reset         : std_logic;
     signal zxn_hdmi_pixel_en      : std_logic;
     signal zxn_hdmi_lock          : std_logic;
@@ -10385,10 +10790,16 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +   signal st_buf_waddr, hd_buf_waddr, buf_waddr : std_logic_vector(16 downto 0);
 +   signal st_buf_raddr, hd_buf_raddr, buf_raddr : std_logic_vector(16 downto 0);
 +   signal buf_rdata              : std_logic_vector(8 downto 0);
++   signal volume_keys            : std_logic_vector(1 downto 0);
++   signal zxn_hd_vol             : std_logic_vector(2 downto 0);
++   signal zxn_hd_key, zxn_hd_key_long, zxn_hd_smooth, zxn_hd_spec_60 : std_logic;
++   signal hdmi_audio_L, hdmi_audio_R : std_logic_vector(12 downto 0);
++   signal box_rgb                : std_logic_vector(8 downto 0);
++   signal box_cell_en            : std_logic;
     
     signal hdmi_min_hactive       : unsigned(9 downto 0);
     signal hdmi_min_hsync         : unsigned(9 downto 0);
-@@ -1010,6 +1049,8 @@ begin
+@@ -1010,6 +1055,8 @@ begin
        
        o_CLK_HDMI_27    => CLK_HDMI,
        o_CLK_HDMI_135   => CLK_HDMIx5,
@@ -10397,7 +10808,7 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
        o_CLK_HDMI_135_N => CLK_HDMIx5_n, -- not actually needed on Xilinx A7 (vivado eliminates it)
  
        -- System Clocks (variable)
-@@ -2059,6 +2100,11 @@ end generate;
+@@ -2059,6 +2106,11 @@ end generate;
        
        o_rgb            => toHDMI_rgb,
  
@@ -10409,7 +10820,18 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
        -- hdmi configuration
        
        i_HACTIVE        => std_logic_vector(hdmi_min_hactive),
-@@ -2104,18 +2150,151 @@ end generate;
+@@ -2094,8 +2146,8 @@ end generate;
+       -- PCM audio
+       
+       I_AUDIO_ENABLE => zxn_hdmi_audio,
+-      I_AUDIO_PCM_L  => '0' & zxn_audio_L & "00",
+-      I_AUDIO_PCM_R  => '0' & zxn_audio_R & "00",
++      I_AUDIO_PCM_L  => '0' & hdmi_audio_L & "00",
++      I_AUDIO_PCM_R  => '0' & hdmi_audio_R & "00",
+       
+       -- TMDS parallel pixel synchronous outputs (serialize LSB first)
+       
+@@ -2104,18 +2156,190 @@ end generate;
        O_BLUE         => tdms_b
     );
  
@@ -10483,13 +10905,52 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +   buf_waddr <= hd_buf_waddr when hd_sel_14_1 = '1' else st_buf_waddr;
 +   buf_raddr <= hd_buf_raddr when hd_sel_1 = '1' else st_buf_raddr;
 +
++   -- the box that says what is on, after NMI+2, 3, 7, O and P; and the HDMI volume, for both HDMI encoders
++
++   HDBOX : entity work.hd_box
++   port map
++   (
++      i_CLK_14       => CLK_14,
++      i_top          => zxn_hd_top,
++      i_px_en        => zxn_hd_pixel,
++      i_rgb          => zxn_rgb,
++      o_rgb          => box_rgb,
++      i_key          => zxn_hd_key,
++      i_key_long     => zxn_hd_key_long,
++      i_hd           => hd_sel_14_1,
++      i_720          => hd_720_14_1,
++      i_60           => hdmi_is_60,
++      i_spec_60      => zxn_hd_spec_60,
++      i_smooth       => zxn_hd_smooth,
++      i_scanlines    => zxn_video_scanlines,
++      i_sound        => zxn_hdmi_audio,
++      i_vol          => zxn_hd_vol,
++      i_row          => zxn_glyph_row,
++      i_hires        => zxn_glyph_hires,
++      i_x            => zxn_glyph_x,
++      i_w            => zxn_glyph_w,
++      i_cell_en      => zxn_glyph_cell_en,
++      o_cell_en      => box_cell_en
++   );
++
++   HDVOL : entity work.hd_vol
++   port map
++   (
++      i_CLK_28       => CLK_28,
++      i_vol          => zxn_hd_vol,
++      i_l            => zxn_audio_L,
++      i_r            => zxn_audio_R,
++      o_l            => hdmi_audio_L,
++      o_r            => hdmi_audio_R
++   );
++
 +   HDBUF : entity work.hd_buf
 +   port map
 +   (
 +      i_CLK_W        => CLK_14,
 +      i_we           => buf_we,
 +      i_waddr        => buf_waddr,
-+      i_wdata        => zxn_rgb,
++      i_wdata        => box_rgb,
 +      i_CLK_R        => CLK_PIX,
 +      i_raddr        => buf_raddr,
 +      o_rdata        => buf_rdata
@@ -10502,7 +10963,7 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +      i_shown        => hd_shown,
 +      i_row          => zxn_glyph_row,
 +      i_hires        => zxn_glyph_hires,
-+      i_cell_en      => zxn_glyph_cell_en,
++      i_cell_en      => box_cell_en,
 +      i_x            => zxn_glyph_x,
 +      i_w            => zxn_glyph_w,
 +      i_char         => zxn_glyph_char,
@@ -10513,8 +10974,8 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +      i_paper        => zxn_glyph_paper,
 +      i_row_en       => zxn_glyph_row_en,
 +      i_width        => zxn_glyph_width,
-+      i_aud_l        => zxn_audio_L,
-+      i_aud_r        => zxn_audio_R,
++      i_aud_l        => hdmi_audio_L,
++      i_aud_r        => hdmi_audio_R,
 +      i_sound        => zxn_hdmi_audio,
 +      i_CLK          => CLK_PIX,
 +      i_rst          => hd_rst,
@@ -10532,8 +10993,8 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +      o_vs           => open,
 +      o_de           => open,
 +      o_rgb          => open
-    );
- 
++   );
++
 +   process (CLK_PIX)
 +   begin
 +      if rising_edge(CLK_PIX) then
@@ -10558,8 +11019,8 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +      i_blue         => pix_b,
 +      o_tmds_p       => hdmi_p_o,
 +      o_tmds_n       => hdmi_n_o
-+   );
-+
+    );
+ 
 +   process (CLK_28)
 +   begin
 +      if rising_edge(CLK_28) then
@@ -10571,7 +11032,17 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
     ------------------------------------------------------------
     -- BUTTONS, JOYSTICKS, MOUSE, KEYBOARD ---------------------
     ------------------------------------------------------------
-@@ -2866,6 +3045,27 @@ end generate;
+@@ -2364,7 +2588,8 @@ end generate;
+       i_button_reset_n  => btn_reset_db_n,          -- F1 = hard reset, F4 = soft reset
+       
+       o_fnkeys          => membrane_function_keys,  -- F10:F1 out
+-      o_fnkeys_ext      => extended_function_keys   -- tzx QWERT
++      o_fnkeys_ext      => extended_function_keys,  -- tzx QWERT
++      o_volkeys         => volume_keys              -- P, O: HDMI volume up, down
+    );
+       
+    -- membrane keyboard
+@@ -2866,6 +3091,33 @@ end generate;
        o_HDMI_RESET         => zxn_hdmi_reset,
        o_HDMI_PIXEL         => zxn_hdmi_pixel_en,
        o_HDMI_LOCK          => zxn_hdmi_lock,
@@ -10581,6 +11052,12 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +      i_HD_ON              => hd_on_1,
 +      i_HD_SLIP            => hd_slip_1,
 +      o_HD_TEST            => zxn_hd_test,
++      i_HD_VOLKEYS         => volume_keys,
++      o_HD_VOL             => zxn_hd_vol,
++      o_HD_KEY             => zxn_hd_key,
++      o_HD_KEY_LONG        => zxn_hd_key_long,
++      o_HD_SMOOTH          => zxn_hd_smooth,
++      o_HD_SPEC_60         => zxn_hd_spec_60,
 +      o_HD_TOP             => zxn_hd_top,
 +      o_HD_PIXEL           => zxn_hd_pixel,
 +      o_GLYPH_ROW          => zxn_glyph_row,

@@ -1,3 +1,82 @@
+diff --git a/cores/zxnext/src/input/membrane/emu_fnkeys.vhd b/cores/zxnext/src/input/membrane/emu_fnkeys.vhd
+index 33691940106094a3f7d818abc925b0157c5b1480..7dfa1528c78b873ce8d83ff831cf005f5c64a0db 100644
+--- a/cores/zxnext/src/input/membrane/emu_fnkeys.vhd
++++ b/cores/zxnext/src/input/membrane/emu_fnkeys.vhd
+@@ -48,7 +48,8 @@ entity emu_fnkeys is
+       i_button_reset_n  : in  std_logic;
+       
+       o_fnkeys          : out std_logic_vector(10 downto 1);
+-      o_fnkeys_ext      : out std_logic_vector(4 downto 0)
++      o_fnkeys_ext      : out std_logic_vector(4 downto 0);
++      o_volkeys         : out std_logic_vector(1 downto 0)              -- P, O: HDMI volume up, down
+    );
+ end entity;
+ 
+@@ -60,7 +61,7 @@ architecture rtl of emu_fnkeys is
+    signal timer_set        : std_logic;
+    signal timer_expired    : std_logic;
+    
+-   type state_t is (S_IDLE, S_MF_ROW_A10, S_MF_ROW_A11, S_MF_ROW_A12, S_MF_DONE, S_RESET_CHECK, S_RESET_DONE);
++   type state_t is (S_IDLE, S_MF_ROW_A10, S_MF_ROW_A11, S_MF_ROW_A12, S_MF_ROW_A13, S_MF_DONE, S_RESET_CHECK, S_RESET_DONE);
+    
+    signal state            : state_t;
+    signal next_state       : state_t;
+@@ -71,6 +72,7 @@ architecture rtl of emu_fnkeys is
+    signal cancel_nmi       : std_logic := '0';
+    signal local_fnkeys     : std_logic_vector(10 downto 1) := (others => '0');
+    signal local_fnkeys_ext : std_logic_vector(4 downto 0)  := (others => '0');
++   signal local_volkeys    : std_logic_vector(1 downto 0)  := (others => '0');
+ 
+ begin
+ 
+@@ -79,6 +81,7 @@ begin
+    
+    o_fnkeys <= local_fnkeys;
+    o_fnkeys_ext <= local_fnkeys_ext;
++   o_volkeys <= local_volkeys;
+    
+    --
+    -- timer
+@@ -189,9 +192,12 @@ gen_sm_ext_1: if ENABLE_FN_EXT = '1' generate
+             if i_button_m1_n = '1' then
+                next_state <= S_MF_DONE;
+             else
+-               next_state <= S_MF_ROW_A10;
++               next_state <= S_MF_ROW_A13;
+             end if;
+ 
++         when S_MF_ROW_A13 =>
++            next_state <= S_MF_ROW_A10;
++
+          when S_MF_DONE =>
+             next_state <= S_IDLE;
+          
+@@ -211,7 +217,7 @@ gen_sm_ext_1: if ENABLE_FN_EXT = '1' generate
+       end case;
+    end process;
+    
+-   local_rows <= i_rows when state = S_IDLE else "11111011" when state = S_MF_ROW_A10 else "11110111" when state = S_MF_ROW_A11 else "11101111";
++   local_rows <= i_rows when state = S_IDLE else "11111011" when state = S_MF_ROW_A10 else "11110111" when state = S_MF_ROW_A11 else "11011111" when state = S_MF_ROW_A13 else "11101111";
+    local_cols <= i_cols when state = S_IDLE else (others => '1');
+ 
+ end generate;
+@@ -273,6 +279,8 @@ gen_fnkey_1: if ENABLE_FN_EXT = '1' generate
+             local_fnkeys_ext <= (others => '0');
+          elsif state = S_MF_ROW_A10 then
+             local_fnkeys_ext <= not (i_cols(0) & i_cols(1) & i_cols(2) & i_cols(3) & i_cols(4));
++         elsif state = S_MF_ROW_A13 then
++            local_volkeys <= not (i_cols(0) & i_cols(1));
+          elsif state = S_MF_ROW_A11 then
+             local_fnkeys(5 downto 1) <= not i_cols(4 downto 0);
+          elsif state = S_MF_ROW_A12 then
+@@ -289,6 +297,7 @@ gen_fnkey_1: if ENABLE_FN_EXT = '1' generate
+             -- S_IDLE
+             local_fnkeys <= (others => '0');
+             local_fnkeys_ext <= (others => '0');
++            local_volkeys <= (others => '0');
+          end if;
+       end if;
+    end process;
 diff --git a/cores/zxnext/src/pll/A7-Issue-5-V3/clock_system.vhd b/cores/zxnext/src/pll/A7-Issue-5-V3/clock_system.vhd
 index 00273c6ac0db1857f8dcb8f54894e0591bed0275..36ab01a71e2f058bde6a19f3c023e96d0de0a15f 100644
 --- a/cores/zxnext/src/pll/A7-Issue-5-V3/clock_system.vhd
@@ -177,10 +256,10 @@ index de0045615e8986403cc495714c0dc33ef3749369..1480f05bf9073b4ef1604b772e285138
     
     -- ula
 diff --git a/cores/zxnext/src/zxnext.vhd b/cores/zxnext/src/zxnext.vhd
-index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca407327cc 100644
+index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..f4d55002891ae069c3491654eabf0a23146fac7c 100644
 --- a/cores/zxnext/src/zxnext.vhd
 +++ b/cores/zxnext/src/zxnext.vhd
-@@ -181,6 +181,28 @@ entity zxnext is
+@@ -181,6 +181,34 @@ entity zxnext is
        o_HDMI_RESET         : out std_logic;
        o_HDMI_PIXEL         : out std_logic;                       -- pixel available
        o_HDMI_LOCK          : out std_logic;                       -- frame lock
@@ -190,6 +269,12 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
 +      i_HD_ON              : in std_logic;                        -- and is on
 +      i_HD_SLIP            : in std_logic;
 +      o_HD_TEST            : out std_logic;
++      i_HD_VOLKEYS         : in std_logic_vector(1 downto 0);     -- NMI+P, NMI+O
++      o_HD_VOL             : out std_logic_vector(2 downto 0);
++      o_HD_KEY             : out std_logic;                       -- change once for each key: show the mode box, long after a new picture
++      o_HD_KEY_LONG        : out std_logic;
++      o_HD_SMOOTH          : out std_logic;
++      o_HD_SPEC_60         : out std_logic;
 +      o_HD_TOP             : out std_logic;                       -- CLK_7: before the 1080p window's first line
 +      o_HD_PIXEL           : out std_logic;                       -- o_RGB is a half pixel of it
 +
@@ -209,13 +294,16 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
        
        -- AUDIO
        
-@@ -1067,6 +1089,46 @@ architecture rtl of zxnext is
+@@ -1067,6 +1095,49 @@ architecture rtl of zxnext is
     signal sprite_pixel_en        : std_logic;
     
     signal sc                     : std_logic_vector(1 downto 0);
 +
 +   signal glyph_sw               : std_logic := '1';
 +   signal hd_on                  : std_logic := '0';
++   signal hd_vol                 : unsigned(2 downto 0) := "011";
++   signal hd_volkey_0, hd_volkey_1 : std_logic_vector(1 downto 0) := "00";
++   signal hd_key, hd_key_long    : std_logic := '0';
 +   signal hd_wanted              : std_logic;
 +   signal hd_wanted_d            : std_logic := '0';
 +   signal hd_720                 : std_logic := '0';
@@ -256,7 +344,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
     signal tm_mem_bank7           : std_logic;
     signal tm_vram_a              : std_logic_vector(13 downto 0);
     signal tm_vram_rd             : std_logic;
-@@ -5070,6 +5132,9 @@ end generate;
+@@ -5070,6 +5141,9 @@ end generate;
        o_ula_pixel             => ula_pixel,
        o_ula_select_bgnd       => ula_select_bgnd,
        o_ula_clipped           => ula_clipped,
@@ -266,7 +354,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
        
        i_ula_clip_x1           => ula_clip_x1_0,
        i_ula_clip_x2           => ula_clip_x2_0,
-@@ -6124,6 +6189,9 @@ end generate;
+@@ -6124,6 +6198,9 @@ end generate;
                 
                 when X"7F" =>
                    nr_7f_user_register_0 <= nr_wr_dat;
@@ -276,7 +364,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
                 
  --             when X"80" =>
  --                nr_80_we <= '1';
-@@ -6488,7 +6556,13 @@ end generate;
+@@ -6488,7 +6565,13 @@ end generate;
           if nr_05_we = '1' then
              nr_05_scandouble_en <= nr_wr_dat(0);
           elsif hotkey_scandouble = '1' then
@@ -291,7 +379,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
           end if;
        end if;
     end process;
-@@ -6498,7 +6572,7 @@ end generate;
+@@ -6498,7 +6581,7 @@ end generate;
        if rising_edge(i_CLK_28) then
           if nr_09_we = '1' then
              nr_09_scanlines <= nr_wr_dat(1 downto 0);
@@ -300,10 +388,13 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
              nr_09_scanlines <= nr_09_scanlines + 1;
           end if;
        end if;
-@@ -6788,6 +6862,12 @@ end generate;
+@@ -6788,6 +6871,15 @@ end generate;
  
              when X"7F" =>
                 port_253b_dat <= nr_7f_user_register_0;
++
++            when X"EA" =>
++               port_253b_dat <= "00000" & std_logic_vector(hd_vol);
 +
 +            when X"EE" =>
 +               port_253b_dat <= "10" & hd_test & (i_HD_ON and not i_HD_SLIP) & hd_720 & hd_wanted & glyph_gate_on & glyph_sw;
@@ -313,7 +404,47 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
                 
              when X"80" =>
                 port_253b_dat <= nr_80_expbus;
-@@ -7528,6 +7608,8 @@ end generate;
+@@ -7040,6 +7132,39 @@ end generate;
+    nr_02_soft_reset <= (hotkey_soft_reset and not nr_03_config_mode) or (nr_02_we and nr_wr_dat(0));
+    nr_02_hard_reset <= hotkey_hard_reset or (nr_02_we and nr_wr_dat(1));
+ 
++   -- HDMI volume, and the keys after which the mode box is shown
++
++   process (i_CLK_28)
++   begin
++      if rising_edge(i_CLK_28) then
++         hd_volkey_1 <= hd_volkey_0;
++         hd_volkey_0 <= i_HD_VOLKEYS;
++         if reset = '1' then
++            hd_vol <= "011";
++         elsif nr_wr_en = '1' and nr_wr_reg = X"EA" then
++            hd_vol <= unsigned(nr_wr_dat(2 downto 0));
++         elsif hd_volkey_0(1) = '1' and hd_volkey_1(1) = '0' and hd_vol /= 7 then
++            hd_vol <= hd_vol + 1;
++         elsif hd_volkey_0(0) = '1' and hd_volkey_1(0) = '0' and hd_vol /= 0 then
++            hd_vol <= hd_vol - 1;
++         end if;
++         if nr_11_video_timing(4 downto 3) /= "00" then
++            if hotkey_scandouble = '1' or hotkey_5060 = '1' then
++               hd_key_long <= not hd_key_long;
++            end if;
++            if hotkey_scanlines = '1' or (hd_volkey_0 and not hd_volkey_1) /= "00" then
++               hd_key <= not hd_key;
++            end if;
++         end if;
++      end if;
++   end process;
++
++   o_HD_VOL <= std_logic_vector(hd_vol);
++   o_HD_KEY <= hd_key;
++   o_HD_KEY_LONG <= hd_key_long;
++   o_HD_SMOOTH <= glyph_sw;
++   o_HD_SPEC_60 <= eff_nr_05_5060;
++
+    -- TZX Hot Keys
+ 
+ gen_tzx_hotkey_0: if g_option(12) = '0' generate
+@@ -7528,6 +7653,8 @@ end generate;
        
        o_hdmi_pixel_en    => hdmi_pixel_en,
        o_hdmi_frame_lock  => hdmi_frame_lock,
@@ -322,7 +453,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
        
        o_hc_ula           => hc,
        o_vc_ula           => vc,
-@@ -7678,6 +7760,7 @@ end generate;
+@@ -7678,6 +7805,7 @@ end generate;
           rgb_blank_n_1   <= rgb_blank_n;
           rgb_hsync_n_1   <= rgb_hsync_n;
           hdmi_pixel_en_1 <= hdmi_pixel_en;
@@ -330,7 +461,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
        
        end if;
     end process;
-@@ -8202,12 +8285,170 @@ end generate;
+@@ -8202,12 +8330,170 @@ end generate;
           end if;
           
           hdmi_pixel_en_7 <= hdmi_pixel_en_6;
@@ -502,7 +633,7 @@ index 970c4fe8e76cd08df71fdae8a49ba8d5c7c79d0a..1fc6ca8d340f828df6331106657a0bca
     -- XILINX PERIPHERALS --------------------------------------
     ------------------------------------------------------------
 diff --git a/cores/zxnext/src/zxnext_top_issue5.vhd b/cores/zxnext/src/zxnext_top_issue5.vhd
-index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a908090f7a063b 100644
+index 2088dc230fd1d60039f00ca18f65cdbf214044d4..2d3d04a7361386d2f51f1e0999a6b8622aaef697 100644
 --- a/cores/zxnext/src/zxnext_top_issue5.vhd
 +++ b/cores/zxnext/src/zxnext_top_issue5.vhd
 @@ -30,7 +30,7 @@ use ieee.std_logic_unsigned.all;
@@ -523,7 +654,7 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
  
     component ps2_mouse
     port
-@@ -449,6 +449,45 @@ architecture rtl of zxnext_top_issue5 is
+@@ -449,6 +449,51 @@ architecture rtl of zxnext_top_issue5 is
     signal zxn_hdmi_reset         : std_logic;
     signal zxn_hdmi_pixel_en      : std_logic;
     signal zxn_hdmi_lock          : std_logic;
@@ -566,10 +697,16 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +   signal st_buf_waddr, hd_buf_waddr, buf_waddr : std_logic_vector(16 downto 0);
 +   signal st_buf_raddr, hd_buf_raddr, buf_raddr : std_logic_vector(16 downto 0);
 +   signal buf_rdata              : std_logic_vector(8 downto 0);
++   signal volume_keys            : std_logic_vector(1 downto 0);
++   signal zxn_hd_vol             : std_logic_vector(2 downto 0);
++   signal zxn_hd_key, zxn_hd_key_long, zxn_hd_smooth, zxn_hd_spec_60 : std_logic;
++   signal hdmi_audio_L, hdmi_audio_R : std_logic_vector(12 downto 0);
++   signal box_rgb                : std_logic_vector(8 downto 0);
++   signal box_cell_en            : std_logic;
     
     signal hdmi_min_hactive       : unsigned(9 downto 0);
     signal hdmi_min_hsync         : unsigned(9 downto 0);
-@@ -1010,6 +1049,8 @@ begin
+@@ -1010,6 +1055,8 @@ begin
        
        o_CLK_HDMI_27    => CLK_HDMI,
        o_CLK_HDMI_135   => CLK_HDMIx5,
@@ -578,7 +715,7 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
        o_CLK_HDMI_135_N => CLK_HDMIx5_n, -- not actually needed on Xilinx A7 (vivado eliminates it)
  
        -- System Clocks (variable)
-@@ -2059,6 +2100,11 @@ end generate;
+@@ -2059,6 +2106,11 @@ end generate;
        
        o_rgb            => toHDMI_rgb,
  
@@ -590,7 +727,18 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
        -- hdmi configuration
        
        i_HACTIVE        => std_logic_vector(hdmi_min_hactive),
-@@ -2104,18 +2150,151 @@ end generate;
+@@ -2094,8 +2146,8 @@ end generate;
+       -- PCM audio
+       
+       I_AUDIO_ENABLE => zxn_hdmi_audio,
+-      I_AUDIO_PCM_L  => '0' & zxn_audio_L & "00",
+-      I_AUDIO_PCM_R  => '0' & zxn_audio_R & "00",
++      I_AUDIO_PCM_L  => '0' & hdmi_audio_L & "00",
++      I_AUDIO_PCM_R  => '0' & hdmi_audio_R & "00",
+       
+       -- TMDS parallel pixel synchronous outputs (serialize LSB first)
+       
+@@ -2104,18 +2156,190 @@ end generate;
        O_BLUE         => tdms_b
     );
  
@@ -664,13 +812,52 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +   buf_waddr <= hd_buf_waddr when hd_sel_14_1 = '1' else st_buf_waddr;
 +   buf_raddr <= hd_buf_raddr when hd_sel_1 = '1' else st_buf_raddr;
 +
++   -- the box that says what is on, after NMI+2, 3, 7, O and P; and the HDMI volume, for both HDMI encoders
++
++   HDBOX : entity work.hd_box
++   port map
++   (
++      i_CLK_14       => CLK_14,
++      i_top          => zxn_hd_top,
++      i_px_en        => zxn_hd_pixel,
++      i_rgb          => zxn_rgb,
++      o_rgb          => box_rgb,
++      i_key          => zxn_hd_key,
++      i_key_long     => zxn_hd_key_long,
++      i_hd           => hd_sel_14_1,
++      i_720          => hd_720_14_1,
++      i_60           => hdmi_is_60,
++      i_spec_60      => zxn_hd_spec_60,
++      i_smooth       => zxn_hd_smooth,
++      i_scanlines    => zxn_video_scanlines,
++      i_sound        => zxn_hdmi_audio,
++      i_vol          => zxn_hd_vol,
++      i_row          => zxn_glyph_row,
++      i_hires        => zxn_glyph_hires,
++      i_x            => zxn_glyph_x,
++      i_w            => zxn_glyph_w,
++      i_cell_en      => zxn_glyph_cell_en,
++      o_cell_en      => box_cell_en
++   );
++
++   HDVOL : entity work.hd_vol
++   port map
++   (
++      i_CLK_28       => CLK_28,
++      i_vol          => zxn_hd_vol,
++      i_l            => zxn_audio_L,
++      i_r            => zxn_audio_R,
++      o_l            => hdmi_audio_L,
++      o_r            => hdmi_audio_R
++   );
++
 +   HDBUF : entity work.hd_buf
 +   port map
 +   (
 +      i_CLK_W        => CLK_14,
 +      i_we           => buf_we,
 +      i_waddr        => buf_waddr,
-+      i_wdata        => zxn_rgb,
++      i_wdata        => box_rgb,
 +      i_CLK_R        => CLK_PIX,
 +      i_raddr        => buf_raddr,
 +      o_rdata        => buf_rdata
@@ -683,7 +870,7 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +      i_shown        => hd_shown,
 +      i_row          => zxn_glyph_row,
 +      i_hires        => zxn_glyph_hires,
-+      i_cell_en      => zxn_glyph_cell_en,
++      i_cell_en      => box_cell_en,
 +      i_x            => zxn_glyph_x,
 +      i_w            => zxn_glyph_w,
 +      i_char         => zxn_glyph_char,
@@ -694,8 +881,8 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +      i_paper        => zxn_glyph_paper,
 +      i_row_en       => zxn_glyph_row_en,
 +      i_width        => zxn_glyph_width,
-+      i_aud_l        => zxn_audio_L,
-+      i_aud_r        => zxn_audio_R,
++      i_aud_l        => hdmi_audio_L,
++      i_aud_r        => hdmi_audio_R,
 +      i_sound        => zxn_hdmi_audio,
 +      i_CLK          => CLK_PIX,
 +      i_rst          => hd_rst,
@@ -713,8 +900,8 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +      o_vs           => open,
 +      o_de           => open,
 +      o_rgb          => open
-    );
- 
++   );
++
 +   process (CLK_PIX)
 +   begin
 +      if rising_edge(CLK_PIX) then
@@ -739,8 +926,8 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +      i_blue         => pix_b,
 +      o_tmds_p       => hdmi_p_o,
 +      o_tmds_n       => hdmi_n_o
-+   );
-+
+    );
+ 
 +   process (CLK_28)
 +   begin
 +      if rising_edge(CLK_28) then
@@ -752,7 +939,17 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
     ------------------------------------------------------------
     -- BUTTONS, JOYSTICKS, MOUSE, KEYBOARD ---------------------
     ------------------------------------------------------------
-@@ -2866,6 +3045,27 @@ end generate;
+@@ -2364,7 +2588,8 @@ end generate;
+       i_button_reset_n  => btn_reset_db_n,          -- F1 = hard reset, F4 = soft reset
+       
+       o_fnkeys          => membrane_function_keys,  -- F10:F1 out
+-      o_fnkeys_ext      => extended_function_keys   -- tzx QWERT
++      o_fnkeys_ext      => extended_function_keys,  -- tzx QWERT
++      o_volkeys         => volume_keys              -- P, O: HDMI volume up, down
+    );
+       
+    -- membrane keyboard
+@@ -2866,6 +3091,33 @@ end generate;
        o_HDMI_RESET         => zxn_hdmi_reset,
        o_HDMI_PIXEL         => zxn_hdmi_pixel_en,
        o_HDMI_LOCK          => zxn_hdmi_lock,
@@ -762,6 +959,12 @@ index 2088dc230fd1d60039f00ca18f65cdbf214044d4..d474e28f7a6415f5bdc275a2a1a90809
 +      i_HD_ON              => hd_on_1,
 +      i_HD_SLIP            => hd_slip_1,
 +      o_HD_TEST            => zxn_hd_test,
++      i_HD_VOLKEYS         => volume_keys,
++      o_HD_VOL             => zxn_hd_vol,
++      o_HD_KEY             => zxn_hd_key,
++      o_HD_KEY_LONG        => zxn_hd_key_long,
++      o_HD_SMOOTH          => zxn_hd_smooth,
++      o_HD_SPEC_60         => zxn_hd_spec_60,
 +      o_HD_TOP             => zxn_hd_top,
 +      o_HD_PIXEL           => zxn_hd_pixel,
 +      o_GLYPH_ROW          => zxn_glyph_row,
