@@ -8,6 +8,8 @@ so does the firmware (`TBBLUE.FW`). The new letters are drawn by the core on the
 
 Unofficial: based on the [official core](https://gitlab.com/SpectrumNext/ZX_Spectrum_Next_FPGA), not made or supported by its authors.
 
+**Latest update (31 December 2026, build 68205f53):** timing improvements.
+
 ## The keys
 
 Hold the **NMI button** on the Next and press a key:
@@ -122,13 +124,13 @@ delete the folder.
 git clone https://gitlab.com/SpectrumNext/ZX_Spectrum_Next_FPGA.git
 cd ZX_Spectrum_Next_FPGA
 git checkout 19bd117856bb522e93f65d47bbe79677ff6488bd
-git apply /path/to/nextgl-21580feb.patch
+git apply /path/to/nextgl-68205f53.patch
 vivado -mode batch -source /path/to/build_ks3_hd.tcl -tclargs \
   "$PWD/cores/zxnext/synth-zxnext/zxnext-issue5/zxnext-issue5.xpr" /path/to/reports
 ```
 
-- `nextgl-21580feb.patch`: everything.
-- `nextgl-21580feb-changed-files-only.patch`: for reading, only the changes to the official files.
+- `nextgl-68205f53.patch`: everything.
+- `nextgl-68205f53-changed-files-only.patch`: for reading, only the changes to the official files.
 
 The patched sources are the ones `core3.bit` was built from (SHA-256 in `machines/nextgl/SHA256SUMS`). A rebuilt file need not be byte-identical.
 
